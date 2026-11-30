@@ -12,7 +12,7 @@ from summaries import (
 
 
 summary_routes = Blueprint("summaries", __name__, url_prefix="/summaries")
-SUMMARY_HTTP_MAX_SECONDS = 20
+SUMMARY_HTTP_MAX_SECONDS = 45
 SUMMARY_ERROR_STATUS = {
     "BUSY": 409,
     "TOPIC_NOT_FOUND": 404,
