@@ -22,7 +22,7 @@ from database import get_db_connection
 ARTICLE_LOCK = "netvora_article_summaries"
 ARTICLE_VERSION = "article-v1"
 SUMMARY_VERSION = "summary-v1"
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "gemini-3.8-flash"  # mismo modelo por defecto que crearTopic.py
 MAX_ATTEMPTS = 3
 STALE_MINUTES = 15
 FAILED_COOLDOWN_MINUTES = 30
@@ -71,22 +71,22 @@ FOCUS = {
 }
 
 STRING = {"type": "STRING"}
-SOURCE_IDS = {"type": "ARRAY", "items": STRING, "minItems": 1, "maxItems": MAX_SOURCES}
+SOURCE_IDS = {"type": "ARRAY", "items": STRING}
 ARTICLE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
         "summary": STRING,
-        "key_points": {"type": "ARRAY", "items": STRING, "minItems": 3, "maxItems": 6},
+        "key_points": {"type": "ARRAY", "items": STRING},
     },
     "required": ["summary", "key_points"],
 }
 NARRATIVE_KINDS = {"NARRATIVE", "MEDIA_DIFFERENCE", "ACTOR", "EMERGING_TOPIC", "CATEGORY"}
 
 
-def _cited_items(properties, minimum=0, maximum=12):
+def _cited_items(properties):
     properties = {**properties, "source_ids": SOURCE_IDS}
     return {
-        "type": "ARRAY", "minItems": minimum, "maxItems": maximum,
+        "type": "ARRAY",
         "items": {"type": "OBJECT", "properties": properties, "required": list(properties)},
     }
 
@@ -95,7 +95,7 @@ SUMMARY_FIELDS = {
     "title": STRING,
     "summary": STRING,
     "summary_source_ids": SOURCE_IDS,
-    "key_points": _cited_items({"text": STRING}, minimum=1),
+    "key_points": _cited_items({"text": STRING}),
     "main_narratives": _cited_items({
         "kind": {"type": "STRING", "enum": sorted(NARRATIVE_KINDS)},
         "name": STRING, "description": STRING,
@@ -145,7 +145,7 @@ def _env_integer(name, default, maximum):
 
 
 def _model():
-    model = os.getenv("GEMINI_SUMMARY_MODEL", DEFAULT_MODEL).strip()
+    model = (os.getenv("GEMINI_SUMMARY_MODEL") or os.getenv("GEMINI_MODEL") or DEFAULT_MODEL).strip()
     if not re.fullmatch(r"gemini-[A-Za-z0-9.-]{1,92}", model):
         raise ValueError("GEMINI_SUMMARY_MODEL debe identificar un modelo Gemini")
     return model
@@ -166,18 +166,15 @@ def _api_options(seconds):
 
 
 def _generate_json(client, model, instruction, payload, schema, tokens, timeout):
+    # Misma configuración que crearTopic.py (temperature + JSON + schema, sin thinking_config
+    # ni max_output_tokens). `tokens` se conserva por compatibilidad con los llamadores.
     options = {
         "http_options": _api_options(timeout),
         "system_instruction": instruction,
+        "temperature": 0.2,
         "response_mime_type": "application/json",
         "response_schema": schema,
-        "max_output_tokens": tokens,
     }
-    if model.startswith("gemini-2.5-flash"):
-        options["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-        options["temperature"] = 0.2
-    elif model.startswith("gemini-3"):
-        options["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
     response = client.models.generate_content(
         model=model, contents=_json(payload), config=types.GenerateContentConfig(**options),
     )

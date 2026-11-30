@@ -91,3 +91,48 @@ class FailedSummaryRetryTest(TestCase):
     def test_reintento_programado_vencido_vuelve_a_intentar(self):
         result, client = self.run_with_row({"next_retry_at": s._utc_now() - timedelta(minutes=1)})
         client.assert_called_once()
+
+
+class GeminiRequestLikeCrearTopicTest(TestCase):
+    def call(self):
+        client = MagicMock()
+        client.models.generate_content.return_value = MagicMock(text='{"summary": "ok"}', model_version=None)
+        data, model = s._generate_json(client, "gemini-3.8-flash", "instr", {"a": 1}, s.SUMMARY_SCHEMA, 2300, 15)
+        return client.models.generate_content.call_args.kwargs, data, model
+
+    def test_config_igual_que_creartopic(self):
+        kwargs, data, model = self.call()
+        config = kwargs["config"]
+        self.assertEqual(kwargs["model"], "gemini-3.8-flash")
+        self.assertEqual(config.temperature, 0.2)
+        self.assertEqual(config.response_mime_type, "application/json")
+        self.assertIsNone(config.thinking_config)
+        self.assertIsNone(config.max_output_tokens)
+        self.assertEqual(config.system_instruction, "instr")
+        self.assertEqual((data, model), ({"summary": "ok"}, "gemini-3.8-flash"))
+
+    def test_esquemas_sin_min_max_items(self):
+        text = s._json([s.SUMMARY_SCHEMA, s.ARTICLE_SCHEMA])
+        self.assertNotIn("minItems", text)
+        self.assertNotIn("maxItems", text)
+
+    def test_modelo_usa_las_mismas_variables_que_creartopic(self):
+        with patch.dict("os.environ", {"GEMINI_SUMMARY_MODEL": "", "GEMINI_MODEL": ""}):
+            self.assertEqual(s._model(), "gemini-3.8-flash")
+        with patch.dict("os.environ", {"GEMINI_SUMMARY_MODEL": "", "GEMINI_MODEL": "gemini-x"}):
+            self.assertEqual(s._model(), "gemini-x")
+        with patch.dict("os.environ", {"GEMINI_SUMMARY_MODEL": "gemini-y", "GEMINI_MODEL": "gemini-x"}):
+            self.assertEqual(s._model(), "gemini-y")
+
+    def test_validacion_python_sigue_rechazando_listas_fuera_de_rango(self):
+        sources = [{"ref": {"id": "article:1", "kind": "article", "article_id": 1}}]
+        base = {"title": "T", "summary": "S", "summary_source_ids": ["article:1"],
+                "main_narratives": [], "timeline": []}
+        with self.assertRaises(ValueError):
+            s._validate_summary({**base, "key_points": []}, sources, [], "GENERAL")
+        with self.assertRaises(ValueError):
+            s._validate_summary({**base, "summary_source_ids": [],
+                                 "key_points": [{"text": "x", "source_ids": ["article:1"]}]}, sources, [], "GENERAL")
+        result = s._validate_summary({**base, "key_points": [{"text": "x", "source_ids": ["article:1"]}]},
+                                     sources, [], "GENERAL")
+        self.assertEqual(result[0]["key_points"][0]["text"], "x")
