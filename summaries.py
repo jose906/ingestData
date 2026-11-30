@@ -91,18 +91,27 @@ def _cited_items(properties):
     }
 
 
-SUMMARY_FIELDS = {
-    "title": STRING,
-    "summary": STRING,
-    "summary_source_ids": SOURCE_IDS,
-    "key_points": _cited_items({"text": STRING}),
-    "main_narratives": _cited_items({
-        "kind": {"type": "STRING", "enum": sorted(NARRATIVE_KINDS)},
-        "name": STRING, "description": STRING,
-    }),
-    "timeline": _cited_items({"date": STRING, "event": STRING}),
-}
-SUMMARY_SCHEMA = {"type": "OBJECT", "properties": SUMMARY_FIELDS, "required": list(SUMMARY_FIELDS)}
+def _narrative_kinds(summary_type):
+    # CATEGORY solo tiene sentido en el panorama GENERAL.
+    return NARRATIVE_KINDS if summary_type == "GENERAL" else NARRATIVE_KINDS - {"CATEGORY"}
+
+
+def _summary_schema(summary_type):
+    fields = {
+        "title": STRING,
+        "summary": STRING,
+        "summary_source_ids": SOURCE_IDS,
+        "key_points": _cited_items({"text": STRING}),
+        "main_narratives": _cited_items({
+            "kind": {"type": "STRING", "enum": sorted(_narrative_kinds(summary_type))},
+            "name": STRING, "description": STRING,
+        }),
+        "timeline": _cited_items({"date": STRING, "event": STRING}),
+    }
+    return {"type": "OBJECT", "properties": fields, "required": list(fields)}
+
+
+SUMMARY_SCHEMA = _summary_schema("GENERAL")
 
 
 def _json(value):
@@ -195,7 +204,6 @@ def _generate_json(client, model, instruction, payload, schema, tokens, timeout)
         f"usage={getattr(response, 'usage_metadata', None)} text_chars={len(response.text or '')}",
         flush=True,
     )
-    print(f"[summaries][gemini] text_inicio={(response.text or '')[:800]!r}", flush=True)
     if not (response.text or "").strip():
         print("[summaries][gemini] respuesta vacía", flush=True)
         raise ValueError("GEMINI_EMPTY_RESPONSE")
@@ -800,61 +808,136 @@ def _prepare_summary(cursor, summary_type, filters, start, end, topic):
     return total, selected, payload, selection
 
 
-def _validated_sources(values, allowed):
-    if not isinstance(values, list) or not values or len(values) > MAX_SOURCES:
-        raise ValueError("GEMINI_INVALID_RESPONSE")
-    if any(not isinstance(item, str) or item not in allowed for item in values):
-        raise ValueError("GEMINI_INVALID_RESPONSE")
-    return list(dict.fromkeys(values))
+MAX_SUMMARY_ITEMS = 12
+
+
+def _text_rule(value, maximum, *, no_urls=False):
+    """Devuelve la regla incumplida por un texto, o None si es válido."""
+    if not isinstance(value, str):
+        return "tipo_no_texto"
+    if not value.strip():
+        return "texto_vacio"
+    if len(value.strip()) > maximum:
+        return f"longitud>{maximum}"
+    if no_urls and OUTPUT_URL.search(value):
+        return "contiene_url"
+    return None
+
+
+def _log_invalid(summary_type, field, index, rule):
+    print(f"[summaries][validacion] {summary_type} campo={field} indice={index} regla={rule}", flush=True)
+
+
+def _validated_sources(values, allowed, summary_type, field, index):
+    """Conserva solo los source_ids conocidos; registra los descartados."""
+    if not isinstance(values, list):
+        _log_invalid(summary_type, field, index, "source_ids_no_es_lista")
+        return []
+    valid = []
+    for position, item in enumerate(values):
+        if not isinstance(item, str) or item not in allowed:
+            _log_invalid(summary_type, field, f"{index}.source_ids[{position}]", "source_id_desconocido")
+        elif item not in valid:
+            valid.append(item)
+    if len(valid) > MAX_SOURCES:
+        _log_invalid(summary_type, field, index, f"source_ids>{MAX_SOURCES}_recortado")
+        valid = valid[:MAX_SOURCES]
+    return valid
+
+
+def _validate_item(item, field, index, allowed, category_names, summary_type):
+    """Valida un elemento de key_points, main_narratives o timeline. None = descartado."""
+    def invalid(rule):
+        _log_invalid(summary_type, field, index, rule)
+        return None
+
+    if not isinstance(item, dict):
+        return invalid("no_es_objeto")
+    source_ids = _validated_sources(item.get("source_ids"), allowed, summary_type, field, index)
+    if not source_ids:
+        return invalid("sin_source_ids_validos")
+
+    if field == "key_points":
+        rule = _text_rule(item.get("text"), 700, no_urls=True)
+        if rule:
+            return invalid(f"text:{rule}")
+        entry = {"text": item["text"].strip()}
+    elif field == "timeline":
+        try:
+            day = _parse_day(item.get("date"), "date").isoformat()
+        except ValueError:
+            return invalid("date:fecha_invalida")
+        rule = _text_rule(item.get("event"), 700, no_urls=True)
+        if rule:
+            return invalid(f"event:{rule}")
+        entry = {"date": day, "event": item["event"].strip()}
+    else:
+        kind = item.get("kind")
+        if not isinstance(kind, str) or kind not in _narrative_kinds(summary_type):
+            return invalid(f"kind:no_permitido({kind if isinstance(kind, str) else type(kind).__name__})")
+        for name, maximum in (("name", 200), ("description", 1000)):
+            rule = _text_rule(item.get(name), maximum, no_urls=True)
+            if rule:
+                return invalid(f"{name}:{rule}")
+        name = item["name"].strip()
+        if kind == "CATEGORY":
+            name = category_names.get(name.casefold())
+            if name is None:
+                return invalid("name:categoria_desconocida")
+        if kind == "MEDIA_DIFFERENCE":
+            media = {
+                ref["medium"] for sid in source_ids
+                for ref in allowed[sid].get("sources", [allowed[sid]]) if ref.get("medium")
+            }
+            if len(media) < 2:
+                return invalid("media_difference:menos_de_2_medios")
+        entry = {"kind": kind, "name": name, "description": item["description"].strip()}
+    return {**entry, "source_ids": source_ids}
 
 
 def _validate_summary(data, sources, categories, summary_type):
+    """Descarta elementos inválidos. Solo falla si title, summary, summary_source_ids
+    o key_points quedan sin contenido válido."""
+    def fail(field, rule):
+        _log_invalid(summary_type, field, "-", rule)
+        raise ValueError("GEMINI_INVALID_RESPONSE")
+
+    if not isinstance(data, dict):
+        fail("respuesta", "no_es_objeto")
     allowed = {source["ref"]["id"]: source["ref"] for source in sources}
     category_names = {category.casefold(): category for category in categories}
-    result = {
-        "title": _validated_text(data.get("title"), 300, no_urls=True),
-        "summary": _validated_text(data.get("summary"), 6000, no_urls=True),
-        "summary_source_ids": _validated_sources(data.get("summary_source_ids"), allowed),
-    }
+
+    result = {}
+    for field, maximum in (("title", 300), ("summary", 6000)):
+        rule = _text_rule(data.get(field), maximum, no_urls=True)
+        if rule:
+            fail(field, rule)
+        result[field] = data[field].strip()
+    result["summary_source_ids"] = _validated_sources(
+        data.get("summary_source_ids"), allowed, summary_type, "summary_source_ids", "-",
+    )
+    if not result["summary_source_ids"]:
+        fail("summary_source_ids", "sin_source_ids_validos")
+
     used = set(result["summary_source_ids"])
     for field in ("key_points", "main_narratives", "timeline"):
         items = data.get(field)
-        if not isinstance(items, list) or len(items) > 12 or (field == "key_points" and not items):
-            raise ValueError("GEMINI_INVALID_RESPONSE")
+        if not isinstance(items, list):
+            _log_invalid(summary_type, field, "-", "no_es_lista")
+            items = []
         result[field] = []
-        for item in items:
-            if not isinstance(item, dict):
-                raise ValueError("GEMINI_INVALID_RESPONSE")
-            source_ids = _validated_sources(item.get("source_ids"), allowed)
-            if field == "key_points":
-                entry = {"text": _validated_text(item.get("text"), 700, no_urls=True)}
-            elif field == "timeline":
-                entry = {
-                    "date": _parse_day(item.get("date"), "date").isoformat(),
-                    "event": _validated_text(item.get("event"), 700, no_urls=True),
-                }
-            else:
-                kind = item.get("kind")
-                name = _validated_text(item.get("name"), 200, no_urls=True)
-                if not isinstance(kind, str) or kind not in NARRATIVE_KINDS:
-                    raise ValueError("GEMINI_INVALID_RESPONSE")
-                if kind == "CATEGORY":
-                    name = category_names.get(name.casefold())
-                    if summary_type != "GENERAL" or name is None:
-                        raise ValueError("GEMINI_INVALID_RESPONSE")
-                if kind == "MEDIA_DIFFERENCE":
-                    media = {
-                        ref["medium"] for sid in source_ids
-                        for ref in allowed[sid].get("sources", [allowed[sid]]) if ref.get("medium")
-                    }
-                    if len(media) < 2:
-                        raise ValueError("GEMINI_INVALID_RESPONSE")
-                entry = {
-                    "kind": kind, "name": name,
-                    "description": _validated_text(item.get("description"), 1000, no_urls=True),
-                }
-            result[field].append({**entry, "source_ids": source_ids})
-            used.update(source_ids)
+        for index, item in enumerate(items):
+            entry = _validate_item(item, field, index, allowed, category_names, summary_type)
+            if entry is None:
+                continue
+            if len(result[field]) >= MAX_SUMMARY_ITEMS:
+                _log_invalid(summary_type, field, index, f"mas_de_{MAX_SUMMARY_ITEMS}_descartado")
+                continue
+            result[field].append(entry)
+            used.update(entry["source_ids"])
+    if not result["key_points"]:
+        fail("key_points", "ningun_key_point_valido")
+
     result["timeline"].sort(key=lambda item: item["date"])
     cited = [source for source in sources if source["ref"]["id"] in used]
     references = [source["ref"] for source in cited]
@@ -1038,7 +1121,7 @@ def _generate_summary(kind, filters, max_seconds):
             print(f"[summaries] {kind} fila id={summary_id} marcada PROCESSING intento={attempt}", flush=True)
             try:
                 data, effective_model = _generate_json(
-                    client, model, SUMMARY_PROMPT + "\n" + FOCUS[kind], payload, SUMMARY_SCHEMA, 2300,
+                    client, model, SUMMARY_PROMPT + "\n" + FOCUS[kind], payload, _summary_schema(kind), 2300,
                     min(timeout, max(0.01, deadline - time.monotonic() - 1)),
                 )
                 try:
@@ -1046,7 +1129,7 @@ def _generate_summary(kind, filters, max_seconds):
                         data, sources, payload["categories"], kind,
                     )
                 except ValueError as error:
-                    print(f"[summaries] {kind} validación falló ({error}) json={_json(data)[:1500]}", flush=True)
+                    print(f"[summaries] {kind} validación falló ({error})", flush=True)
                     raise
                 print(f"[summaries] {kind} validación ok citadas={len(cited)} articulos={len(article_ids)}", flush=True)
                 stored_filters = {
