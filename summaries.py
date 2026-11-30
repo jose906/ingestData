@@ -25,6 +25,7 @@ SUMMARY_VERSION = "summary-v1"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_ATTEMPTS = 3
 STALE_MINUTES = 15
+FAILED_COOLDOWN_MINUTES = 30
 MIN_ARTICLE_WORDS = 40
 MAX_ARTICLE_CHARS = 18_000
 MAX_TWEETS = 120
@@ -205,13 +206,20 @@ def _provider_error(error, attempt):
         elif status in (408, 409, 500, 502, 503, 504):
             code = "GEMINI_TEMPORARY"
         else:
-            code, delay = "GEMINI_REJECTED", None
+            code, delay = "GEMINI_REJECTED", 900
     elif isinstance(error, (TimeoutError, TimeoutException)):
         code = "GEMINI_TIMEOUT"
     elif isinstance(error, ValueError):
         code = "GEMINI_EMPTY_RESPONSE" if str(error) == "GEMINI_EMPTY_RESPONSE" else "GEMINI_INVALID_RESPONSE"
     else:
         code = "GEMINI_CONNECTION"
+    detail = (error.message or "") if isinstance(error, APIError) else str(error)
+    print(
+        f"[summaries] gemini_error={code} http={getattr(error, 'code', None)} "
+        f"status={getattr(error, 'status', None)} tipo={type(error).__name__} "
+        f"mensaje={' '.join(detail.split())[:500]}",
+        flush=True,
+    )
     return code, _utc_now() + timedelta(seconds=delay) if delay and attempt < MAX_ATTEMPTS else None, stop
 
 
@@ -954,7 +962,12 @@ def _generate_summary(kind, filters, max_seconds):
             return _failure("PROCESSING_EXPIRED", id=row["id"])
         if same_input and row["status"] == "FAILED":
             retry_at = row["next_retry_at"]
-            if attempts >= MAX_ATTEMPTS or retry_at is None or retry_at > now:
+            if attempts >= MAX_ATTEMPTS or retry_at is None:
+                # Sin reintento programado: nuevo ciclo de intentos tras un enfriamiento.
+                started_at = row["processing_started_at"]
+                retry_at = started_at + timedelta(minutes=FAILED_COOLDOWN_MINUTES) if started_at else None
+                attempts = 0
+            if retry_at is not None and retry_at > now:
                 return _failure(row["error_message"] or "SUMMARY_FAILED", id=row["id"], next_retry_at=_iso(retry_at))
 
         if deadline - time.monotonic() <= 1:
