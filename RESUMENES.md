@@ -614,3 +614,33 @@ gcloud run services describe netvoraback --region europe-west1 --format=yaml | g
 4. **Programar** `GET /summaries/articles` (por ejemplo con Cloud Scheduler) para que haya artículos resumidos; sin ellos, los resúmenes consolidados tienen menos evidencia.
 5. **Un solo módulo** para la normalización de filtros y el `scope_hash`, compartido entre tweets e ingestData, o una prueba que compare ambos para evitar que se desalineen.
 6. **Generación asíncrona** (opcional): si los periodos grandes siguen acercándose a 45 s, pasar a un modelo de "encolar y consultar".
+
+---
+
+## 16. Generación a pedido (2026-11-30)
+
+### 16.1 Resumen de la noticia ("Ver resumen de la noticia")
+
+Antes solo se mostraba lo que el job `GET /summaries/articles` había resumido. Ahora, al abrir el botón:
+
+```
+front  POST /summaries/article {tweetid, generate:true}
+tweets  lee web_articles del tweet → si todo está READY responde al instante
+        si hay alguno PENDING (o el tweet aún no tiene noticias registradas):
+          POST {INGEST_SERVICE_URL}/summaries/tweet_articles {tweetid}   (timeout 5/55)
+ingestData summarize_tweet_articles():
+          GET_LOCK netvora_tweet_articles_<id> → _register_links del tweet
+          → scraping inmediato (≤ 3 noticias, ≤ 20 s, mismas reglas que el job)
+          → _summarize_batch(article_ids=…) con Gemini (resto del presupuesto de 45 s)
+tweets  vuelve a leer y responde {articles[], generated, generation_error}
+```
+
+Cada artículo trae `state`: `READY` | `PENDING` | `UNAVAILABLE` (+ `unavailable_reason`: `ROBOTS_DISALLOWED`, `PAGE_BLOCKED`, `NOT_HTML`, `INSUFFICIENT_CONTENT`…). Solo se llama a ingestData si hay algo `PENDING`, así que los artículos bloqueados no gastan llamadas.
+
+### 16.2 Resumen consolidado en Categoría y Tópicos
+
+`<app-ai-summary [autoGenerate]="true">`: si la lectura devuelve `SUMMARY_NOT_FOUND` y el alcance es `CATEGORY` o `TOPIC`, se genera sin pulsar el botón. Los alcances `CUSTOM` (búsqueda o medios elegidos) mantienen el botón para no generar un resumen por cada cambio de filtro.
+
+### 16.3 Prioridad
+
+Los jobs de scraping y de resúmenes de artículos procesan ahora los artículos **más recientes primero** (`ORDER BY article_id DESC`).

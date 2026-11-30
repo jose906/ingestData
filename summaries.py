@@ -17,6 +17,9 @@ except ImportError:
 
 from crearTopic import get_gemini_client
 from database import get_db_connection
+from scrapping import HTTP_SOCKET_MAX_SECONDS, PENDING_SQL, _download_session, _register_links, _save_result
+from scrapping import MAX_ATTEMPTS as SCRAPE_MAX_ATTEMPTS
+from scrapping import scrape_article
 
 
 ARTICLE_LOCK = "netvora_article_summaries"
@@ -348,8 +351,114 @@ def generate_pending_article_summaries(limit=10, *, max_seconds=None):
     return result
 
 
-def _summarize_batch(conn, cursor, stack, deadline, model, limit, timeout, call_limit, result):
+TWEET_ARTICLES_LIMIT = 3
+TWEET_SCRAPE_SECONDS = 20
+TWEET_GEMINI_RESERVE_SECONDS = 18
+
+
+def _scrape_tweet_articles(conn, cursor, tweetid, deadline, result):
+    """Descarga ahora los artículos pendientes de un tweet (mismas reglas que el job de scraping)."""
+    cursor.execute(
+        f"""
+        SELECT A.article_id, A.url, A.scraping_status, A.scraping_attempts
+        FROM tweet_articles TA JOIN web_articles A ON A.article_id = TA.article_id
+        WHERE TA.tweetid = %s AND A.scraping_attempts < %s AND ({PENDING_SQL})
+        ORDER BY A.article_id DESC LIMIT %s
+        """,
+        (tweetid, SCRAPE_MAX_ATTEMPTS, TWEET_ARTICLES_LIMIT),
+    )
+    rows = cursor.fetchall()
+    conn.commit()
+    if not rows or deadline - time.monotonic() <= 1:
+        return
+    with _download_session(deadline, HTTP_SOCKET_MAX_SECONDS) as download:
+        for article_id, url, previous_status, attempts in rows:
+            if deadline - time.monotonic() <= 1:
+                result["time_limit_reached"] = True
+                break
+            scraped = scrape_article(url, download=download)
+            error = scraped["error"]
+            print(f"[summaries] tweet={tweetid} scraping article_id={article_id} ok={scraped['ok']} "
+                  f"error={error} http={scraped['http_status']}", flush=True)
+            if error == "EXECUTION_LIMIT" or (error == "TIMEOUT" and time.monotonic() >= deadline):
+                result["time_limit_reached"] = True
+                break
+            if error == "DOMAIN_COOLDOWN":
+                continue
+            try:
+                saved = _save_result(cursor, article_id, previous_status, attempts, scraped)
+            except DataError:
+                conn.rollback()
+                scraped.update(ok=False, scraping_status="FAILED", error="STORAGE_ERROR", retryable=False)
+                saved = _save_result(cursor, article_id, previous_status, attempts, scraped)
+            conn.commit()
+            if saved and scraped["ok"]:
+                result["articles_scraped"] += 1
+            elif saved:
+                errors = result["scraping_errors"]
+                errors[error] = errors.get(error, 0) + 1
+
+
+def summarize_tweet_articles(tweetid, *, max_seconds=None):
+    """Resumen a pedido: registra, descarga y resume los artículos enlazados desde un tweet."""
+    started = time.monotonic()
+    deadline = _deadline(started, max_seconds)
+    if isinstance(tweetid, str) and tweetid.isascii() and tweetid.isdecimal() and len(tweetid) <= 19:
+        tweetid = int(tweetid)
+    tweetid = _integer(tweetid, "tweetid", 2**63 - 1)
+    timeout = _env_integer("GEMINI_SUMMARY_TIMEOUT", 15, 60)
+    model = _model()
+    result = dict.fromkeys((
+        "links_found", "articles", "articles_scraped", "articles_pending", "articles_processed",
+        "summaries_generated", "summaries_failed", "summaries_skipped", "articles_sampled", "gemini_requests",
+    ), 0)
+    result.update(ok=True, tweetid=str(tweetid), model=model, errors={}, scraping_errors={})
+
+    with closing(get_db_connection()) as conn, closing(conn.cursor()) as cursor, \
+            closing(conn.cursor(dictionary=True)) as rows_cursor, ExitStack() as stack:
+        cursor.execute("SELECT GET_LOCK(%s, 0)", (f"netvora_tweet_articles_{tweetid}",))
+        acquired, = cursor.fetchone()
+        if acquired != 1:
+            result.update(ok=False, error="BUSY")
+            return result
+
+        cursor.execute("SELECT expanded_urls FROM Tweets WHERE tweetid = %s", (tweetid,))
+        row = cursor.fetchone()
+        if row is None:
+            conn.commit()
+            result.update(ok=False, error="TWEET_NOT_FOUND")
+            return result
+        # El job periódico puede no haber registrado aún los enlaces de este tweet.
+        stats = dict.fromkeys(("urls_found", "articles_registered", "relations_created",
+                               "articles_already_registered"), 0)
+        _register_links(cursor, tweetid, row[0], stats)
+        conn.commit()
+        result["links_found"] = stats["urls_found"]
+
+        scrape_deadline = min(started + TWEET_SCRAPE_SECONDS, deadline - TWEET_GEMINI_RESERVE_SECONDS)
+        _scrape_tweet_articles(conn, cursor, tweetid, scrape_deadline, result)
+
+        cursor.execute("SELECT article_id FROM tweet_articles WHERE tweetid = %s ORDER BY article_id DESC LIMIT %s",
+                       (tweetid, TWEET_ARTICLES_LIMIT))
+        article_ids = [article_id for article_id, in cursor.fetchall()]
+        conn.commit()
+        result["articles"] = len(article_ids)
+        if article_ids:
+            _summarize_batch(conn, rows_cursor, stack, deadline, model, len(article_ids), timeout,
+                             len(article_ids), result, article_ids)
+
+    result["elapsed_seconds"] = round(time.monotonic() - started, 2)
+    print(f"[summaries] tweet={tweetid} articulos={result['articles']} descargados={result['articles_scraped']} "
+          f"resumidos={result['summaries_generated']} errores={result['errors']} "
+          f"scraping={result['scraping_errors']} segundos={result['elapsed_seconds']}", flush=True)
+    return result
+
+
+def _summarize_batch(conn, cursor, stack, deadline, model, limit, timeout, call_limit, result, article_ids=()):
     stale = _utc_now() - timedelta(minutes=STALE_MINUTES)
+    # Con article_ids (resumen a pedido de un tweet) solo se procesan esos artículos.
+    scope = f" AND article_id IN ({_placeholders(article_ids)})" if article_ids else ""
+    scope_values = tuple(article_ids)
     cursor.execute(
         """
         UPDATE web_articles SET summary_status = 'FAILED', summary_error = 'PROCESSING_EXPIRED',
@@ -360,16 +469,19 @@ def _summarize_batch(conn, cursor, stack, deadline, model, limit, timeout, call_
         """,
         (MAX_ATTEMPTS, stale, limit),
     )
-    cursor.execute(f"SELECT COUNT(*) AS total FROM web_articles WHERE {ARTICLE_PENDING}", (MAX_ATTEMPTS, stale))
+    cursor.execute(
+        f"SELECT COUNT(*) AS total FROM web_articles WHERE ({ARTICLE_PENDING}){scope}",
+        (MAX_ATTEMPTS, stale, *scope_values),
+    )
     result["articles_pending"] = cursor.fetchone()["total"]
     cursor.execute(
         f"""
         SELECT article_id, title, domain, published_at, LEFT(content, %s) AS content,
             content_hash, summary_status, summary_attempts
-        FROM web_articles WHERE {ARTICLE_PENDING}
-        ORDER BY article_id LIMIT %s
+        FROM web_articles WHERE ({ARTICLE_PENDING}){scope}
+        ORDER BY article_id DESC LIMIT %s
         """,
-        (MAX_ARTICLE_CHARS + 1, MAX_ATTEMPTS, stale, limit),
+        (MAX_ARTICLE_CHARS + 1, MAX_ATTEMPTS, stale, *scope_values, limit),
     )
     rows = cursor.fetchall()
     conn.commit()

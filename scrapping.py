@@ -820,7 +820,7 @@ def _scrape_pending_articles(conn, cursor, limit, timeout, deadline):
         f"""
         SELECT article_id, url, scraping_status, scraping_attempts FROM web_articles
         WHERE scraping_attempts < %s AND ({PENDING_SQL})
-        ORDER BY article_id LIMIT %s
+        ORDER BY article_id DESC LIMIT %s
         """,
         (MAX_ATTEMPTS, limit),
     )

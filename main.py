@@ -18,7 +18,7 @@ from crearTopic import insertar_nuevos_topicos
 from scrapping import register_articles, run_scraping, scrape_pending_articles
 from summaries import (
     generate_category_summary, generate_custom_summary, generate_general_summary,
-    generate_pending_article_summaries, generate_topic_summary,
+    generate_pending_article_summaries, generate_topic_summary, summarize_tweet_articles,
 )
 from stance import (
     ejecutar_stance_por_target,
@@ -1448,6 +1448,7 @@ SUMMARY_HTTP_MAX_SECONDS = 45
 SUMMARY_ERROR_STATUS = {
     "BUSY": 409,
     "TOPIC_NOT_FOUND": 404,
+    "TWEET_NOT_FOUND": 404,
     "NO_SOURCES": 422,
     "GEMINI_QUOTA": 429,
     "GEMINI_BILLING": 503,
@@ -1484,6 +1485,20 @@ def summary_articles_handler():
         print(f"[summaries][main] GET /summaries/articles limit={limit}", flush=True)
         resultado = generate_pending_article_summaries(
             limit=limit,
+            max_seconds=SUMMARY_HTTP_MAX_SECONDS
+        )
+        return summary_response(resultado)
+    except Exception as e:
+        return summary_error_response(e)
+
+
+@app.route("/summaries/tweet_articles", methods=["POST"])
+def summary_tweet_articles_handler():
+    try:
+        datos = request.get_json(silent=True) or {}
+        print(f"[summaries][main] POST /summaries/tweet_articles datos={datos}", flush=True)
+        resultado = summarize_tweet_articles(
+            tweetid=datos.get("tweetid"),
             max_seconds=SUMMARY_HTTP_MAX_SECONDS
         )
         return summary_response(resultado)
