@@ -16,7 +16,10 @@ import json
 from selectTopics import classify_tweets
 from crearTopic import insertar_nuevos_topicos
 from scrapping import register_articles, run_scraping, scrape_pending_articles
-from summary_routes import summary_routes
+from summaries import (
+    generate_category_summary, generate_custom_summary, generate_general_summary,
+    generate_pending_article_summaries, generate_topic_summary,
+)
 from stance import (
     ejecutar_stance_por_target,
     ejecutar_targets_topicos,
@@ -49,7 +52,6 @@ REQUEST_SLEEP_SECONDS = 0.2
 BOLIVIA_TZ = timezone(timedelta(hours=-4))
 
 app = Flask(__name__)
-app.register_blueprint(summary_routes)
 
 
 @app.before_request
@@ -1437,6 +1439,117 @@ def scrape_articles_handler():
 @app.route("/articles/run", methods=["GET"])
 def run_articles_handler():
     return article_job_response(run_scraping)
+
+
+# ================== RESÚMENES ==================
+# Llamadas desde netvoraback (tweets/helpers/summaries.py): POST {INGEST_SERVICE_URL}/summaries/<tipo>
+
+SUMMARY_HTTP_MAX_SECONDS = 45
+SUMMARY_ERROR_STATUS = {
+    "BUSY": 409,
+    "TOPIC_NOT_FOUND": 404,
+    "NO_SOURCES": 422,
+    "GEMINI_QUOTA": 429,
+    "GEMINI_BILLING": 503,
+    "GEMINI_CONFIGURATION": 503,
+    "EXECUTION_LIMIT": 503,
+    "MYSQL_DATA_ERROR": 500,
+}
+
+
+def summary_response(resultado):
+    status = 200 if resultado["ok"] else SUMMARY_ERROR_STATUS.get(resultado["error"], 502)
+    print(
+        f"[summaries][main] {request.path} http={status} ok={resultado['ok']} "
+        f"error={resultado.get('error')} gemini_http_status={resultado.get('gemini_http_status')} "
+        f"reused={resultado.get('reused')} next_retry_at={resultado.get('next_retry_at')}",
+        flush=True,
+    )
+    return jsonify(resultado), status
+
+
+def summary_error_response(error):
+    if isinstance(error, ValueError):
+        print(f"[summaries][main] {request.path} http=400 error={error}", flush=True)
+        return jsonify({"ok": False, "error": str(error)}), 400
+    print(f"[summaries][main] {request.path} http=500 tipo={type(error).__name__} msg={error}", flush=True)
+    app.logger.exception("Falló el trabajo de resúmenes")
+    return jsonify({"ok": False, "error": "SUMMARY_ERROR"}), 500
+
+
+@app.route("/summaries/articles", methods=["GET"])
+def summary_articles_handler():
+    try:
+        limit = request.args.get("limit", 10, type=int)
+        print(f"[summaries][main] GET /summaries/articles limit={limit}", flush=True)
+        resultado = generate_pending_article_summaries(
+            limit=limit,
+            max_seconds=SUMMARY_HTTP_MAX_SECONDS
+        )
+        return summary_response(resultado)
+    except Exception as e:
+        return summary_error_response(e)
+
+
+@app.route("/summaries/topic", methods=["POST"])
+def summary_topic_handler():
+    try:
+        datos = request.get_json(silent=True) or {}
+        print(f"[summaries][main] POST /summaries/topic datos={datos}", flush=True)
+        resultado = generate_topic_summary(
+            topic_id=datos.get("topic_id"),
+            start_date=datos.get("start_date"),
+            end_date=datos.get("end_date"),
+            max_seconds=SUMMARY_HTTP_MAX_SECONDS
+        )
+        return summary_response(resultado)
+    except Exception as e:
+        return summary_error_response(e)
+
+
+@app.route("/summaries/category", methods=["POST"])
+def summary_category_handler():
+    try:
+        datos = request.get_json(silent=True) or {}
+        print(f"[summaries][main] POST /summaries/category datos={datos}", flush=True)
+        resultado = generate_category_summary(
+            category=datos.get("category"),
+            start_date=datos.get("start_date"),
+            end_date=datos.get("end_date"),
+            max_seconds=SUMMARY_HTTP_MAX_SECONDS
+        )
+        return summary_response(resultado)
+    except Exception as e:
+        return summary_error_response(e)
+
+
+@app.route("/summaries/general", methods=["POST"])
+def summary_general_handler():
+    try:
+        datos = request.get_json(silent=True) or {}
+        print(f"[summaries][main] POST /summaries/general datos={datos}", flush=True)
+        resultado = generate_general_summary(
+            start_date=datos.get("start_date"),
+            end_date=datos.get("end_date"),
+            max_seconds=SUMMARY_HTTP_MAX_SECONDS
+        )
+        return summary_response(resultado)
+    except Exception as e:
+        return summary_error_response(e)
+
+
+@app.route("/summaries/custom", methods=["POST"])
+def summary_custom_handler():
+    try:
+        datos = request.get_json(silent=True) or {}
+        print(f"[summaries][main] POST /summaries/custom datos={datos}", flush=True)
+        resultado = generate_custom_summary(
+            filters=datos.get("filters"),
+            max_seconds=SUMMARY_HTTP_MAX_SECONDS
+        )
+        return summary_response(resultado)
+    except Exception as e:
+        return summary_error_response(e)
 
 
 if __name__ == "__main__":

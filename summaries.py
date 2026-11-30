@@ -175,14 +175,35 @@ def _generate_json(client, model, instruction, payload, schema, tokens, timeout)
         "response_mime_type": "application/json",
         "response_schema": schema,
     }
-    response = client.models.generate_content(
-        model=model, contents=_json(payload), config=types.GenerateContentConfig(**options),
+    contents = _json(payload)
+    print(
+        f"[summaries][gemini] request modelo={model} timeout={timeout:.1f}s "
+        f"config={sorted(key for key in options if key != 'system_instruction')} "
+        f"temperature={options['temperature']} instruccion_chars={len(instruction)} "
+        f"payload_chars={len(contents)} fuentes={len(payload.get('sources', [])) if isinstance(payload, dict) else '-'}",
+        flush=True,
     )
+    started = time.monotonic()
+    response = client.models.generate_content(
+        model=model, contents=contents, config=types.GenerateContentConfig(**options),
+    )
+    candidate = response.candidates[0] if getattr(response, "candidates", None) else None
+    print(
+        f"[summaries][gemini] response segundos={time.monotonic() - started:.2f} "
+        f"model_version={getattr(response, 'model_version', None)} "
+        f"finish_reason={getattr(candidate, 'finish_reason', None)} "
+        f"usage={getattr(response, 'usage_metadata', None)} text_chars={len(response.text or '')}",
+        flush=True,
+    )
+    print(f"[summaries][gemini] text_inicio={(response.text or '')[:800]!r}", flush=True)
     if not (response.text or "").strip():
+        print("[summaries][gemini] respuesta vacía", flush=True)
         raise ValueError("GEMINI_EMPTY_RESPONSE")
     data = _read_json(response.text, {})
     if not data:
+        print("[summaries][gemini] JSON inválido en la respuesta", flush=True)
         raise ValueError("GEMINI_INVALID_RESPONSE")
+    print(f"[summaries][gemini] json_campos={sorted(data)}", flush=True)
     effective_model = getattr(response, "model_version", None) or model
     return data, effective_model[:100]
 
@@ -480,22 +501,26 @@ def _filter_text(value, label, limit, *, handle=False):
 
 
 def generate_topic_summary(topic_id, start_date=None, end_date=None, *, max_seconds=None):
+    print(f"[summaries] TOPIC entrada topic_id={topic_id!r} start={start_date!r} end={end_date!r}", flush=True)
     filters = _period(start_date, end_date, required=False)
     filters["topic_id"] = _integer(topic_id, "topic_id", (1 << 63) - 1)
     return _generate_summary("TOPIC", filters, max_seconds)
 
 
 def generate_category_summary(category, start_date, end_date, *, max_seconds=None):
+    print(f"[summaries] CATEGORY entrada category={category!r} start={start_date!r} end={end_date!r}", flush=True)
     filters = _period(start_date, end_date, required=True)
     filters["category"] = _filter_text(category, "category", 100)
     return _generate_summary("CATEGORY", filters, max_seconds)
 
 
 def generate_general_summary(start_date, end_date, *, max_seconds=None):
+    print(f"[summaries] GENERAL entrada start={start_date!r} end={end_date!r} max_seconds={max_seconds}", flush=True)
     return _generate_summary("GENERAL", _period(start_date, end_date, required=True), max_seconds)
 
 
 def generate_custom_summary(filters, *, max_seconds=None):
+    print(f"[summaries] CUSTOM entrada filters={filters!r}", flush=True)
     keys = {"start_date", "end_date", "categories", "topic_ids", "media", "keywords", "search"}
     if not isinstance(filters, dict) or set(filters) - keys:
         raise ValueError("filters contiene campos desconocidos")
@@ -907,10 +932,17 @@ def _generate_summary(kind, filters, max_seconds):
     model = _model()
     start, end = _date_bounds(filters)
     scope_hash = _hash({"type": kind, "filters": filters})
+    print(
+        f"[summaries] {kind} filtros={_json(filters)} scope_hash={scope_hash[:16]} modelo={model} "
+        f"limite={deadline - started:.0f}s gemini_timeout={timeout}s inicio={start} fin_excl={end}",
+        flush=True,
+    )
 
     print(f"[summaries] {kind} etapa=mysql", flush=True)
     with closing(get_db_connection()) as conn, closing(conn.cursor(dictionary=True)) as cursor:
+        print(f"[summaries] {kind} mysql conectado segundos={time.monotonic() - started:.2f}", flush=True)
         if not _get_lock(cursor, "netvora_summary_" + scope_hash[:48]):
+            print(f"[summaries] {kind} lock ocupado -> BUSY", flush=True)
             return _failure("BUSY")
 
         topic = None
@@ -921,6 +953,7 @@ def _generate_summary(kind, filters, max_seconds):
             )
             entry = cursor.fetchone()
             if not entry:
+                print(f"[summaries] {kind} topic_id={filters['topic_id']} no existe -> TOPIC_NOT_FOUND", flush=True)
                 return _failure("TOPIC_NOT_FOUND")
             name, name_limited = _excerpt(entry["topic_name"], 500)
             target, target_limited = _excerpt(entry["main_target"], 500)
@@ -933,29 +966,47 @@ def _generate_summary(kind, filters, max_seconds):
         cursor.execute("SELECT * FROM generated_summaries WHERE scope_hash = %s AND user_id IS NULL", (scope_hash,))
         row = cursor.fetchone()
         now = _utc_now()
+        if row:
+            print(
+                f"[summaries] {kind} fila_existente id={row['id']} status={row['status']} attempts={row['attempts']} "
+                f"error={row['error_message']} next_retry_at={row['next_retry_at']} "
+                f"processing_started_at={row['processing_started_at']} prompt_version={row['prompt_version']}",
+                flush=True,
+            )
+        else:
+            print(f"[summaries] {kind} sin fila previa en generated_summaries", flush=True)
         cutoff = now - timedelta(minutes=STALE_MINUTES)
         if row and row["status"] == "PROCESSING" and row["processing_started_at"] and row["processing_started_at"] > cutoff:
+            print(f"[summaries] {kind} otra generación en curso -> BUSY", flush=True)
             return _failure("BUSY")
 
         total, sources, payload, selection = _prepare_summary(cursor, kind, filters, start, end, topic)
         conn.commit()
-        print(f"[summaries] {kind} publicaciones={total} fuentes={len(sources)}", flush=True)
+        print(
+            f"[summaries] {kind} publicaciones={total} fuentes={len(sources)} seleccion={selection} "
+            f"ids={[source['ref']['id'] for source in sources]} segundos={time.monotonic() - started:.2f}",
+            flush=True,
+        )
         if not sources:
+            print(f"[summaries] {kind} sin fuentes -> NO_SOURCES", flush=True)
             return _failure("NO_SOURCES", total_tweets=total)
 
         input_hash = _hash({"model": model, "prompt_version": SUMMARY_VERSION, "payload": payload})
         same_input = row and row["input_hash"] == input_hash and row["prompt_version"] == SUMMARY_VERSION
+        print(f"[summaries] {kind} input_hash={input_hash[:16]} misma_entrada={bool(same_input)}", flush=True)
         if same_input and row["status"] == "COMPLETED" and _selection_metadata(row).get("sources"):
             if row["total_tweets"] != total:
                 cursor.execute("UPDATE generated_summaries SET total_tweets = %s WHERE id = %s", (total, row["id"]))
                 conn.commit()
                 row["total_tweets"] = total
+            print(f"[summaries] {kind} reutilizado id={row['id']} (sin llamar a Gemini)", flush=True)
             return _summary_result(row, reused=True)
 
         attempts = row["attempts"] if same_input else 0
         if same_input and attempts >= MAX_ATTEMPTS and row["status"] == "PROCESSING":
             _set_summary_failure(cursor, row["id"], "PROCESSING_EXPIRED", None)
             conn.commit()
+            print(f"[summaries] {kind} PROCESSING con intentos agotados -> PROCESSING_EXPIRED", flush=True)
             return _failure("PROCESSING_EXPIRED", id=row["id"])
         if same_input and row["status"] == "FAILED":
             retry_at = row["next_retry_at"]
@@ -964,28 +1015,40 @@ def _generate_summary(kind, filters, max_seconds):
                 started_at = row["processing_started_at"]
                 retry_at = started_at + timedelta(minutes=FAILED_COOLDOWN_MINUTES) if started_at else None
                 attempts = 0
+                print(f"[summaries] {kind} FAILED sin reintento -> nuevo ciclo desde {retry_at}", flush=True)
             if retry_at is not None and retry_at > now:
+                print(f"[summaries] {kind} esperando reintento hasta {retry_at} (ahora {now}) "
+                      f"error_guardado={row['error_message']}", flush=True)
                 return _failure(row["error_message"] or "SUMMARY_FAILED", id=row["id"], next_retry_at=_iso(retry_at))
 
         if deadline - time.monotonic() <= 1:
+            print(f"[summaries] {kind} sin tiempo antes de Gemini -> EXECUTION_LIMIT "
+                  f"segundos={time.monotonic() - started:.2f}", flush=True)
             return _failure("EXECUTION_LIMIT", time_limit_reached=True)
         attempt = attempts + 1
         print(f"[summaries] {kind} etapa=gemini modelo={model} intento={attempt}", flush=True)
         try:
             client_context = get_gemini_client(_api_options(timeout))
-        except RuntimeError:
+        except RuntimeError as error:
+            print(f"[summaries] {kind} cliente Gemini no disponible ({error}) -> GEMINI_CONFIGURATION", flush=True)
             return _failure("GEMINI_CONFIGURATION")
         with client_context as client:
             summary_id = _claim_summary(cursor, row, kind, filters, start, end, scope_hash, input_hash, model, attempt)
             conn.commit()
+            print(f"[summaries] {kind} fila id={summary_id} marcada PROCESSING intento={attempt}", flush=True)
             try:
                 data, effective_model = _generate_json(
                     client, model, SUMMARY_PROMPT + "\n" + FOCUS[kind], payload, SUMMARY_SCHEMA, 2300,
                     min(timeout, max(0.01, deadline - time.monotonic() - 1)),
                 )
-                data, cited, references, article_ids, source_count = _validate_summary(
-                    data, sources, payload["categories"], kind,
-                )
+                try:
+                    data, cited, references, article_ids, source_count = _validate_summary(
+                        data, sources, payload["categories"], kind,
+                    )
+                except ValueError as error:
+                    print(f"[summaries] {kind} validación falló ({error}) json={_json(data)[:1500]}", flush=True)
+                    raise
+                print(f"[summaries] {kind} validación ok citadas={len(cited)} articulos={len(article_ids)}", flush=True)
                 stored_filters = {
                     **filters,
                     "_selection": {
@@ -1013,16 +1076,19 @@ def _generate_summary(kind, filters, max_seconds):
                 code, retry_at, _ = _provider_error(error, attempt)
                 _set_summary_failure(cursor, summary_id, code, retry_at)
                 conn.commit()
+                print(f"[summaries] {kind} id={summary_id} FAILED error={code} next_retry_at={retry_at}", flush=True)
                 failure = _failure(code, id=summary_id, gemini_requests=1, next_retry_at=_iso(retry_at))
                 if isinstance(error, APIError):
                     failure["gemini_http_status"] = error.code
                 return failure
-            except DataError:
+            except DataError as error:
+                print(f"[summaries] {kind} id={summary_id} MYSQL_DATA_ERROR {error}", flush=True)
                 conn.rollback()
                 _set_summary_failure(cursor, summary_id, "MYSQL_DATA_ERROR", None)
                 conn.commit()
                 return _failure("MYSQL_DATA_ERROR", id=summary_id, gemini_requests=1)
             conn.commit()
+            print(f"[summaries] {kind} id={summary_id} COMPLETED segundos={time.monotonic() - started:.2f}", flush=True)
 
         return _summary_result({
             **data, "id": summary_id, "summary_type": kind, "model": effective_model,

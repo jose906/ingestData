@@ -45,7 +45,7 @@ flowchart LR
     U[Usuario] --> F[frontTweets<br/>AiSummaryComponent]
     F -- "POST /summaries<br/>POST /summaries/article" --> T[tweets / netvoraback<br/>helpers/summaries.py]
     T -- "Lectura" --> DB[(MySQL / Cloud SQL)]
-    T -- "POST /summaries/&lt;tipo&gt;<br/>(solo si generate=true)" --> I[ingestData<br/>summary_routes.py + summaries.py]
+    T -- "POST /summaries/&lt;tipo&gt;<br/>(solo si generate=true)" --> I[ingestData<br/>main.py + summaries.py]
     I -- "Fuentes, locks, guardado" --> DB
     I -- "generate_content (JSON)" --> G[Gemini API]
     S[Proceso periódico] -- "GET /summaries/articles" --> I
@@ -249,7 +249,7 @@ si no                                       → _request_summary()
 
 ## 5. Generación: ingestData
 
-### 5.1 Rutas (`summary_routes.py`, blueprint `/summaries`)
+### 5.1 Rutas (`main.py`, sección RESÚMENES)
 
 | Método y ruta | Parámetros | Función |
 |---|---|---|
@@ -259,7 +259,7 @@ si no                                       → _request_summary()
 | `POST /summaries/general` | `start_date`, `end_date` | `generate_general_summary` |
 | `POST /summaries/custom` | `filters` | `generate_custom_summary` |
 
-- `_summary_params(required, optional)` rechaza campos desconocidos o faltantes con `ValueError` (400).
+- Cada ruta sigue el estilo del resto de `main.py`: `@app.route(..., methods=[...])`, lee `request.get_json()` (o `?limit=` en `/summaries/articles`), llama a la función con `max_seconds` y responde con `summary_response` (traduce el error a HTTP) o `summary_error_response` (`ValueError` → 400, otra excepción → 500 `SUMMARY_ERROR`). Imprime `[summaries][main]` en cada paso.
 - Todas reciben `max_seconds=SUMMARY_HTTP_MAX_SECONDS` (**45**).
 - Manejadores de error: `ValueError` → 400; `MySQLError` → 500 `MYSQL_ERROR`; cualquier otro → 500 `SUMMARY_ERROR`.
 - `_summary_response` traduce `result["error"]` con `SUMMARY_ERROR_STATUS` (ver §8).
@@ -541,7 +541,7 @@ netvoraback-...run.app/summaries:1  Failed to load resource: ... 503 ()
 
 | Proyecto | Archivo | Cambio |
 |---|---|---|
-| ingestData | `summary_routes.py` | `SUMMARY_HTTP_MAX_SECONDS`: 20 → **45** |
+| ingestData | `main.py` (antes `summary_routes.py`) | `SUMMARY_HTTP_MAX_SECONDS`: 20 → **45** |
 | tweets | `helpers/summaries.py` | Sin resumen y `generate:false` → **200** `{ok:false, error:"SUMMARY_NOT_FOUND"}` |
 | tweets | `helpers/summaries.py` | 429/503 de ingestData → se agrega **`detail`** con la causa (`GEMINI_QUOTA`, `GEMINI_BILLING`, `GEMINI_CONFIGURATION`, `EXECUTION_LIMIT`) y se registra el error desconocido |
 | tweets | `helpers/summaries.py` | Timeout hacia ingestData: `(3, 25)` → **`(5, 55)`** |
