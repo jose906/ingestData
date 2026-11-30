@@ -6,7 +6,9 @@ import logging
 import os
 import re
 import socket
+import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager, nullcontext
@@ -84,6 +86,14 @@ ARTICLE_BODY = (
     ".post-content, .post-body, .story-body, .story-content, .nota-contenido, "
     ".contenido-noticia, .field-name-body, .field--name-body"
 )
+# robots.txt y la última petición por dominio se conservan entre ejecuciones de la misma instancia,
+# así un Crawl-delay largo no obliga a esperar dentro de una sola ejecución de 20 s.
+ROBOTS_TTL_SECONDS = 6 * 60 * 60
+ROBOTS_CACHE = {}
+LAST_REQUEST = {}
+CRAWL_STATE_LOCK = threading.Lock()
+PAYWALL = '#paywall, .paywall, [data-paywall="true"]'
+HIDDEN_STYLE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.I)
 CLUTTER_TEXT = re.compile(
     r"^(?:publicidad|advertisement|s[ií]guenos|suscr[ií]bete|noticias relacionadas|"
     r"te puede interesar|lee tambi[eé]n|lea tambi[eé]n|compartir en)\b",
@@ -347,7 +357,8 @@ def _read_body(response, max_bytes, deadline):
         if len(header) > 10 or int(header) > max_bytes:
             raise ValueError("RESPONSE_TOO_LARGE", response.status_code)
         length = int(header)
-    if response.headers.get("Content-Encoding", "identity").lower().strip() not in ("", "identity"):
+    encoding = response.headers.get("Content-Encoding", "identity").lower().strip()
+    if encoding not in ("", "identity", "gzip", "x-gzip", "deflate"):
         raise ValueError("UNSUPPORTED_ENCODING", response.status_code)
 
     body = bytearray()
@@ -363,7 +374,25 @@ def _read_body(response, max_bytes, deadline):
     _remaining(deadline)
     if length is not None and len(body) != length:
         raise requests.ConnectionError
+    if encoding in ("gzip", "x-gzip", "deflate"):
+        # Algunos CDN comprimen aunque se pida identity. Se descomprime con el mismo límite de tamaño.
+        return _decompress(bytes(body), max_bytes, response.status_code)
     return bytes(body)
+
+
+def _decompress(data, max_bytes, status):
+    try:
+        decompressor = zlib.decompressobj(zlib.MAX_WBITS | 32)  # gzip o zlib, detectado por la cabecera
+        try:
+            output = decompressor.decompress(data, max_bytes + 1)
+        except zlib.error:
+            decompressor = zlib.decompressobj(-zlib.MAX_WBITS)  # deflate sin cabecera
+            output = decompressor.decompress(data, max_bytes + 1)
+    except zlib.error:
+        raise ValueError("UNSUPPORTED_ENCODING", status) from None
+    if len(output) > max_bytes or decompressor.unconsumed_tail:
+        raise ValueError("RESPONSE_TOO_LARGE", status)
+    return output
 
 
 @contextmanager
@@ -374,11 +403,9 @@ def _download_session(deadline, timeout):
             "User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.5",
             "Accept-Language": "es-BO,es;q=0.9", "Accept-Encoding": "identity",
         })
-        robots_cache = {}
-        last_request = {}
+        last_request = LAST_REQUEST
         cooldowns = {}
         domain_delays = {}
-        run_seconds = deadline - time.monotonic()
 
         def download(url, *, robots_file=False):
             for _ in range(6):
@@ -391,15 +418,15 @@ def _download_session(deadline, timeout):
                 domain = parts.hostname[4:] if parts.hostname.startswith("www.") else parts.hostname
                 if not robots_file:
                     origin = f"{parts.scheme}://{parts.netloc}"
-                    if origin not in robots_cache:
-                        try:
-                            _, rules = download(origin + "/robots.txt", robots_file=True)
-                        except requests.HTTPError as error:
-                            if error.response.status_code in BLOCKED_HTTP:
-                                raise PermissionError("ROBOTS_DISALLOWED", error.response.status_code) from None
-                            raise
-                        robots_cache[origin] = Protego.parse(rules.decode("utf-8-sig", errors="replace"))
-                    rules = robots_cache[origin]
+                    with CRAWL_STATE_LOCK:
+                        cached = ROBOTS_CACHE.get(origin)
+                    if not cached or cached[1] <= time.monotonic():
+                        _, rules = download(origin + "/robots.txt", robots_file=True)
+                        cached = (Protego.parse(rules.decode("utf-8-sig", errors="replace")),
+                                  time.monotonic() + ROBOTS_TTL_SECONDS)
+                        with CRAWL_STATE_LOCK:
+                            ROBOTS_CACHE[origin] = cached
+                    rules = cached[0]
                     if not rules.can_fetch(url, BOT):
                         raise PermissionError("ROBOTS_DISALLOWED")
                     rate = rules.request_rate(BOT)
@@ -413,8 +440,10 @@ def _download_session(deadline, timeout):
                 wait = max(0, last_request.get(domain, now - delay) + delay - now)
                 if cooldowns.get(domain, 0) > now:
                     raise TimeoutError("DOMAIN_COOLDOWN")
-                if delay > 1 and delay >= run_seconds:
-                    raise PermissionError("ROBOTS_DELAY_EXCEEDS_BUDGET")
+                if wait and delay > 1 and wait >= _remaining(deadline):
+                    # Falta de tiempo, no de permiso: el artículo queda pendiente para la próxima ejecución,
+                    # que ya tendrá robots.txt en caché y no tendrá que esperar el Crawl-delay.
+                    raise TimeoutError("ROBOTS_DELAY_EXCEEDS_BUDGET")
                 if wait >= _remaining(deadline):
                     raise TimeoutError("EXECUTION_LIMIT")
                 if wait:
@@ -432,7 +461,8 @@ def _download_session(deadline, timeout):
                             raise ValueError("INVALID_REDIRECT")
                         url = urljoin(url, location)
                         continue
-                    if robots_file and status in (204, 404, 410):
+                    if robots_file and (status == 204 or (400 <= status < 500 and status != 429)):
+                        # RFC 9309: un robots.txt no disponible (4xx) permite rastrear.
                         return url, b""
                     if status != 200:
                         if status in (429, 503):
@@ -443,7 +473,8 @@ def _download_session(deadline, timeout):
                     if robots_file:
                         body = _read_body(response, 512_000, deadline)
                         if content_type in ("text/html", "application/xhtml+xml") or body.lstrip().startswith(b"<"):
-                            raise PermissionError("ROBOTS_UNAVAILABLE", status)
+                            # Página HTML en lugar de robots.txt (404 disfrazado): el sitio no publica reglas.
+                            return url, b""
                         return url, body
                     if content_type and content_type not in ("text/html", "application/xhtml+xml"):
                         raise ValueError("NOT_HTML", status)
@@ -586,6 +617,27 @@ def _url_from_metadata(base, value, *, same_site=False):
     return url
 
 
+def _visible(element):
+    for node in (element, *element.parents):
+        attrs = getattr(node, "attrs", None) or {}
+        if "hidden" in attrs or str(attrs.get("aria-hidden", "")).lower() == "true":
+            return False
+        if HIDDEN_STYLE.search(str(attrs.get("style", ""))):
+            return False
+    return True
+
+
+def _amp_url(html, url):
+    link = BeautifulSoup(html, "html.parser").select_one('link[rel~="amphtml"][href]')
+    amp = _url_from_metadata(url, link.get("href")) if link else None
+    if not amp or amp == normalize_url(url):
+        return None
+    hosts = [urlsplit(address).hostname for address in (url, amp)]
+    # Mismo sitio, aceptando subdominios amp.* o m.* del mismo dominio.
+    base = hosts[0][4:] if hosts[0].startswith("www.") else hosts[0]
+    return amp if hosts[1] == hosts[0] or hosts[1].endswith("." + base) else None
+
+
 def _extract_article(html, url):
     soup = BeautifulSoup(html, "html.parser")
     title_tag = soup.select_one("article h1, main h1") or soup.find("h1")
@@ -597,14 +649,14 @@ def _extract_article(html, url):
     parts = article.get("hasPart", [])
     access.extend(part.get("isAccessibleForFree") for part in (parts if isinstance(parts, list) else [parts])
                   if isinstance(part, dict))
-    paywall = soup.select_one('#paywall:not([hidden]), .paywall:not([hidden]), [data-paywall="true"]')
+    paywall = any(_visible(element) and element.get_text(strip=True) for element in soup.select(PAYWALL))
     if (
         any(str(value).lower() == "false" for value in access)
         or (obtener_meta(soup, "article:content_tier") or "").lower() in ("locked", "metered")
         or RESTRICTED.search(obtener_meta(soup, "robots", BOT, BOT.lower()) or "")
         or any(BLOCKED_TITLE.match(value) for value in (heading, page_title, og_title) if value)
         or soup.select_one("#challenge-form, #cf-challenge-running, form[action*='captcha']")
-        or (paywall and paywall.get_text(strip=True))
+        or paywall
     ):
         raise PermissionError("PAGE_BLOCKED", 200)
 
@@ -720,8 +772,18 @@ def scrape_article(url, *, timeout=10, download=None):
     try:
         with (nullcontext(download) if download else _download_session(time.monotonic() + 60, timeout)) as get:
             final_url, html = get(url)
-        result.update(final_url=final_url, domain=urlsplit(final_url).hostname, http_status=200)
-        result.update(_extract_article(html, final_url))
+            result.update(final_url=final_url, domain=urlsplit(final_url).hostname, http_status=200)
+            try:
+                article = _extract_article(html, final_url)
+            except ValueError as error:
+                # Sitios que cargan el texto con JavaScript suelen publicar una versión AMP completa.
+                amp = error.args[:1] == ("INSUFFICIENT_CONTENT",) and _amp_url(html, final_url)
+                if not amp:
+                    raise
+                _, amp_html = get(amp)
+                article = _extract_article(amp_html, amp)
+                article["selector_used"] = f"amp:{article['selector_used']}"
+        result.update(article)
         result.update(ok=True, scraping_status="COMPLETED")
     except requests.HTTPError as error:
         status = error.response.status_code
@@ -744,6 +806,7 @@ def scrape_article(url, *, timeout=10, download=None):
             result.update(error="CONNECTION_ERROR", retryable=True)
     except TimeoutError as error:
         result["error"] = str(error)
+        result["retryable"] = result["error"] == "ROBOTS_DELAY_EXCEEDS_BUDGET"
     except (requests.RequestException, TransportError, OSError) as error:
         if error.args and isinstance(error.args[0], ReadTimeoutError):
             result.update(error="TIMEOUT", retryable=True)
@@ -838,7 +901,7 @@ def _scrape_pending_articles(conn, cursor, limit, timeout, deadline):
             if error == "EXECUTION_LIMIT" or (error == "TIMEOUT" and time.monotonic() >= deadline):
                 stats["time_limit_reached"] = True
                 break
-            if error == "DOMAIN_COOLDOWN":
+            if error in ("DOMAIN_COOLDOWN", "ROBOTS_DELAY_EXCEEDS_BUDGET"):
                 continue
             try:
                 saved = _save_result(cursor, article_id, previous_status, attempts, result)

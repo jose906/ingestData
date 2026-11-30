@@ -1,1 +1,1 @@
-web: gunicorn --bind :$PORT --workers 1 --threads 8 --timeout ${GUNICORN_TIMEOUT:-300} main:app
+web: gunicorn --bind :$PORT --workers 1 --threads ${GUNICORN_THREADS:-16} --timeout ${GUNICORN_TIMEOUT:-300} main:app

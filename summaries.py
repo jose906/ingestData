@@ -383,7 +383,7 @@ def _scrape_tweet_articles(conn, cursor, tweetid, deadline, result):
             if error == "EXECUTION_LIMIT" or (error == "TIMEOUT" and time.monotonic() >= deadline):
                 result["time_limit_reached"] = True
                 break
-            if error == "DOMAIN_COOLDOWN":
+            if error in ("DOMAIN_COOLDOWN", "ROBOTS_DELAY_EXCEEDS_BUDGET"):
                 continue
             try:
                 saved = _save_result(cursor, article_id, previous_status, attempts, scraped)

@@ -45,7 +45,7 @@ TWEETS_URL = "https://api.twitter.com/2/tweets/search/recent"
 #TWEETS_URL = "https://api.twitter.com/2/users/{}/tweets"
 
 
-MAX_USERS_PER_RUN = 5
+MAX_USERS_PER_RUN = 5  # tope de INGEST_PAGES_PER_RUN (llamadas a X por ejecución de /ingest)
 MAX_RESULTS_PER_CALL = 100  # máximo permitido por endpoint
 REQUEST_SLEEP_SECONDS = 0.2 
 
@@ -641,6 +641,151 @@ def update_all():
             except Exception:
                 pass
 
+def ingest_next_user(conn, cur, allow_reset=True):
+    """Procesa una página de la siguiente cuenta pendiente. Devuelve (respuesta JSON, status HTTP)."""
+    users = get_users(limit=1)
+
+    if not users and allow_reset:
+        update_all()
+        users = get_users(limit=1)
+
+    if not users:
+        return jsonify({
+            "ok": True,
+            "message": "No hay usuarios para procesar"
+        }), 200
+
+    user = users[0]
+
+    user_id = user["idTweetUser"]
+    username = user["TweetUser"]
+    last_tweetid = user["last_tweetid"]
+    pagination_token = user["pagination_token"]
+
+    print(
+        f"Procesando @{username} | "
+        f"last_tweetid={last_tweetid} | "
+        f"pagination={bool(pagination_token)}"
+    )
+
+    resultado = fetch_tweets_for_user(username=username,last_tweetid=last_tweetid,pagination_token=pagination_token)
+
+    # ----------------------------------------
+    # ERROR / RATE LIMIT
+    # ----------------------------------------
+
+    if not resultado["ok"]:
+
+        if resultado.get("rate_limit"):
+            return jsonify({
+                "ok": False,
+                "user": username,
+                "rate_limit": True,
+                "error": resultado.get("error")
+            }), 429
+
+        if resultado.get("reset_pagination"):
+            update_pagination_token(cur, user_id, None)
+            conn.commit()
+            return jsonify({"ok": False, "retry": True, "user": username}), 502
+
+        if resultado.get("reset_since_id"):
+
+            cur.execute(
+                """
+                UPDATE TweetUser
+                SET
+                    last_tweetid = 1,
+                    pagination_token = NULL,
+                    tweets_procesados = 0
+                WHERE idTweetUser = %s
+                """,
+                (user_id,)
+            )
+
+            conn.commit()
+
+            return jsonify({
+                "ok": True,
+                "user": username,
+                "reset_since_id": True,
+                "message": (
+                    "El since_id era inválido. "
+                    "La cuenta fue reiniciada y se procesará nuevamente "
+                    "desde la búsqueda reciente."
+                )
+                }), 200
+        return jsonify({
+            "ok": False,
+            "user": username,
+            "error": resultado.get("error")
+        }), 502
+
+    tweets = resultado["tweets"]
+    next_token = resultado["next_token"]
+
+    guardados = 0
+
+    # ----------------------------------------
+    # Confirmar las escrituras y el avance de página en la misma transacción.
+    for tweet in tweets:
+        guardados += insert_or_update_tweet(cur, tweet, user_id)
+
+    # TODAVÍA QUEDAN MÁS PÁGINAS
+    # ----------------------------------------
+
+    if next_token:
+
+        update_pagination_token(cur,user_id,next_token)
+
+        conn.commit()
+
+        return jsonify({
+            "ok": True,
+            "user": username,
+            "tweets_recibidos": len(tweets),
+            "tweets_guardados": guardados,
+            "pagination_pending": True,
+            "message": "Página guardada. La cuenta continuará en la siguiente ejecución."
+        }), 200
+
+    # ----------------------------------------
+    # YA TERMINAMOS TODAS LAS PÁGINAS
+    # ----------------------------------------
+
+    nuevo_last_tweetid = max_tweet_id(
+        cur,
+        user_id
+    )
+
+    cur.execute(
+        """
+        UPDATE TweetUser
+        SET
+            last_tweetid = %s,
+            pagination_token = NULL,
+            tweets_procesados = 1
+        WHERE idTweetUser = %s
+        """,
+        (
+            str(nuevo_last_tweetid) if nuevo_last_tweetid else last_tweetid,
+            user_id
+        )
+    )
+
+    conn.commit()
+
+    return jsonify({
+        "ok": True,
+        "user": username,
+        "tweets_recibidos": len(tweets),
+        "tweets_guardados": guardados,
+        "pagination_pending": False,
+        "last_tweetid": nuevo_last_tweetid,
+        "message": "Cuenta procesada completamente."
+    }), 200
+
+
 # ================== CLOUD RUN HANDLER ==================
 
 @app.route("/ingest", methods=["GET"])
@@ -667,147 +812,31 @@ def ingest_handler():
                 "message": "Ya existe otra ejecución de ingest en proceso."
             }), 200
 
-        users = get_users(limit=1)
+        pages = min(max(int(os.getenv("INGEST_PAGES_PER_RUN", "1") or 1), 1), MAX_USERS_PER_RUN)
+        started = time.monotonic()
+        results = []
+        for page in range(pages):
+            if page:
+                # Una página puede tardar; no se arranca otra si queda poco del timeout de Cloud Run.
+                if time.monotonic() - started > 120:
+                    break
+                time.sleep(REQUEST_SLEEP_SECONDS)
+            response, status = ingest_next_user(conn, cur, allow_reset=page == 0)
+            results.append((response, status))
+            data = response.get_json(silent=True) or {}
+            if status != 200 or not data.get("user"):
+                break
 
-        if not users:
-            update_all()
-            users = get_users(limit=1)
-
-        if not users:
-            return jsonify({
-                "ok": True,
-                "message": "No hay usuarios para procesar"
-            }), 200
-
-        user = users[0]
-
-        user_id = user["idTweetUser"]
-        username = user["TweetUser"]
-        last_tweetid = user["last_tweetid"]
-        pagination_token = user["pagination_token"]
-
-        print(
-            f"Procesando @{username} | "
-            f"last_tweetid={last_tweetid} | "
-            f"pagination={bool(pagination_token)}"
-        )
-
-        resultado = fetch_tweets_for_user(username=username,last_tweetid=last_tweetid,pagination_token=pagination_token)
-
-        # ----------------------------------------
-        # ERROR / RATE LIMIT
-        # ----------------------------------------
-
-        if not resultado["ok"]:
-
-            if resultado.get("rate_limit"):
-                return jsonify({
-                    "ok": False,
-                    "user": username,
-                    "rate_limit": True,
-                    "error": resultado.get("error")
-                }), 429
-
-            if resultado.get("reset_pagination"):
-                update_pagination_token(cur, user_id, None)
-                conn.commit()
-                return jsonify({"ok": False, "retry": True, "user": username}), 502
-
-            if resultado.get("reset_since_id"):
-
-                cur.execute(
-                    """
-                    UPDATE TweetUser
-                    SET
-                        last_tweetid = 1,
-                        pagination_token = NULL,
-                        tweets_procesados = 0
-                    WHERE idTweetUser = %s
-                    """,
-                    (user_id,)
-                )
-
-                conn.commit()
-
-                return jsonify({
-                    "ok": True,
-                    "user": username,
-                    "reset_since_id": True,
-                    "message": (
-                        "El since_id era inválido. "
-                        "La cuenta fue reiniciada y se procesará nuevamente "
-                        "desde la búsqueda reciente."
-                    )
-                    }), 200
-            return jsonify({
-                "ok": False,
-                "user": username,
-                "error": resultado.get("error")
-            }), 502
-
-        tweets = resultado["tweets"]
-        next_token = resultado["next_token"]
-
-        guardados = 0
-
-        # ----------------------------------------
-        # Confirmar las escrituras y el avance de página en la misma transacción.
-        for tweet in tweets:
-            guardados += insert_or_update_tweet(cur, tweet, user_id)
-
-        # TODAVÍA QUEDAN MÁS PÁGINAS
-        # ----------------------------------------
-
-        if next_token:
-
-            update_pagination_token(cur,user_id,next_token)
-
-            conn.commit()
-
-            return jsonify({
-                "ok": True,
-                "user": username,
-                "tweets_recibidos": len(tweets),
-                "tweets_guardados": guardados,
-                "pagination_pending": True,
-                "message": "Página guardada. La cuenta continuará en la siguiente ejecución."
-            }), 200
-
-        # ----------------------------------------
-        # YA TERMINAMOS TODAS LAS PÁGINAS
-        # ----------------------------------------
-
-        nuevo_last_tweetid = max_tweet_id(
-            cur,
-            user_id
-        )
-
-        cur.execute(
-            """
-            UPDATE TweetUser
-            SET
-                last_tweetid = %s,
-                pagination_token = NULL,
-                tweets_procesados = 1
-            WHERE idTweetUser = %s
-            """,
-            (
-                str(nuevo_last_tweetid) if nuevo_last_tweetid else last_tweetid,
-                user_id
-            )
-        )
-
-        conn.commit()
-
+        if len(results) == 1:
+            return results[0]
+        status = next((status for _, status in results if status != 200), 200)
+        payloads = [response.get_json(silent=True) for response, _ in results]
         return jsonify({
-            "ok": True,
-            "user": username,
-            "tweets_recibidos": len(tweets),
-            "tweets_guardados": guardados,
-            "pagination_pending": False,
-            "last_tweetid": nuevo_last_tweetid,
-            "message": "Cuenta procesada completamente."
-        }), 200
+            "ok": status == 200,
+            "pages": len(payloads),
+            "tweets_guardados": sum((item or {}).get("tweets_guardados", 0) for item in payloads),
+            "results": payloads,
+        }), status
 
     except Exception:
         if conn is not None:

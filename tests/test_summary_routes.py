@@ -99,7 +99,11 @@ class SummaryRoutesTest(TestCase):
         self.assertIn("tipo=RuntimeError msg=Falta DB", self.output.getvalue())
 
     def test_resumenes_no_exigen_token_de_jobs(self):
-        with patch.dict("os.environ", {"INGEST_JOB_TOKEN": "secreto"}), \
-                patch("main.generate_general_summary", return_value={"ok": True}) as generate:
-            generate.__name__ = "generate_general_summary"
-            self.assertEqual(self.client.post("/summaries/general", json=BODY).status_code, 200)
+        rutas = (("post", "/summaries/general", "main.generate_general_summary"),
+                 ("post", "/summaries/tweet_articles", "main.summarize_tweet_articles"),
+                 ("get", "/summaries/articles", "main.generate_pending_article_summaries"))
+        for method, ruta, target in rutas:
+            with self.subTest(ruta=ruta), patch.dict("os.environ", {"INGEST_JOB_TOKEN": "secreto"}), \
+                    patch(target, return_value={"ok": True}):
+                kwargs = {"json": BODY} if method == "post" else {}
+                self.assertEqual(getattr(self.client, method)(ruta, **kwargs).status_code, 200)
