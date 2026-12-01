@@ -1566,7 +1566,7 @@ def summary_category_handler():
     except Exception as e:
         return summary_error_response(e)
 
-
+    
 @app.route("/summaries/general", methods=["POST"])
 def summary_general_handler():
     try:
